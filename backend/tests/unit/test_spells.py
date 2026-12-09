@@ -1,9 +1,13 @@
+import gzip
+import zlib
 from contextlib import asynccontextmanager
+from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import aiohttp
+import httpx
 import pytest
-from multidict import CIMultiDict
 
 from src.constants import DEFAULT_ROBOTS
 from src.exceptions import MaximumArtifactSizeExceeded
@@ -41,22 +45,69 @@ class TestEnsureText:
         assert ensure_text("") == ""
 
 
-def text_session(content):
+def text_session(content, encodings=()):
     """Provide an async response that yields the supplied bytes."""
 
-    async def chunks(_size):
-        yield content
+    body = BytesIO(content)
+
+    async def read(size):
+        return body.read(min(7, size))
 
     @asynccontextmanager
     async def get(_url, **_kwargs):
         yield SimpleNamespace(
-            headers=CIMultiDict(), content=SimpleNamespace(iter_chunked=chunks)
+            status=200,
+            raw_headers=[(b"Content-Encoding", value.encode()) for value in encodings],
+            content=SimpleNamespace(read=read),
         )
 
     return SimpleNamespace(get=get)
 
 
 class TestFetchText:
+    @pytest.mark.parametrize(
+        ("encodings", "wire"),
+        [
+            ((), b"build log"),
+            (("identity",), b"build log"),
+            (("gzip",), gzip.compress(b"build log")),
+            (("deflate",), zlib.compress(b"build log")),
+            (("deflate",), zlib.compress(b"build log", wbits=-15)),
+            (("gzip, deflate",), zlib.compress(gzip.compress(b"build log"))),
+            (("deflate", "GZip"), gzip.compress(zlib.compress(b"build log"))),
+            (("gzip, gzip",), gzip.compress(gzip.compress(b"build log"))),
+            (("br",), bytes.fromhex("0f04806275696c64206c6f6703")),
+            (("zstd",), bytes.fromhex("28b52ffd04584900006275696c64206c6f676363fdcc")),
+        ],
+    )
+    async def test_previous_httpx_decoding(self, encodings, wire):
+        """Match HTTPX on fragmented wire data, including optional codecs."""
+        headers = [("Content-Encoding", value) for value in encodings]
+        expected = httpx.Response(200, headers=headers, content=wire).text
+        download = await fetch_text(
+            "https://example.com/build.log.gz", text_session(wire, encodings)
+        )
+        assert download.text == expected
+
+    async def test_corrupt_inner_encoding(self):
+        """Report a decoding failure through the remote download error handler."""
+        client = text_session(zlib.compress(b"not a gzip stream"), ("gzip, deflate",))
+        with pytest.raises(aiohttp.ClientPayloadError):
+            await fetch_text("https://example.com/build.log.gz", client)
+
+    @pytest.mark.parametrize("length", [1024, 1025])
+    async def test_stacked_decoded_limit(self, monkeypatch, length):
+        """Count decoded bytes, not either of the compressed representations."""
+        monkeypatch.setattr("src.spells.LOG_DETECTIVE_MAX_ARTIFACT_SIZE", 1)
+        wire = zlib.compress(gzip.compress(b"x" * length))
+        client = text_session(wire, ("gzip, deflate",))
+        if length == 1024:
+            download = await fetch_text("https://example.com/log", client)
+            assert download.text == "x" * length
+        else:
+            with pytest.raises(MaximumArtifactSizeExceeded):
+                await fetch_text("https://example.com/log", client)
+
     async def test_encoding_set_to_utf8(self):
         """Response encoding should be set to UTF-8."""
         url = "http://example.com/log.txt"
@@ -66,7 +117,6 @@ class TestFetchText:
         response = await fetch_text(url, client=client)
         assert response.text == czech_text
 
-    @pytest.mark.filterwarnings("ignore::RuntimeWarning")
     async def test_raises_on_oversized_response(self):
         """Response exceeding size limit should raise MaximumArtifactSizeExceeded."""
         url = "http://example.com/huge.log"

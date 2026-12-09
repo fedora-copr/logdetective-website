@@ -67,6 +67,7 @@ def redirect_location(path, port):
 async def resource_server(monkeypatch):
     """Route validated public fixture addresses to a controlled test server."""
     calls = []
+    empty_responses = {"/no-location": "302 Found", "/missing": "404 Not Found"}
 
     async def serve(reader, writer):
         try:
@@ -91,6 +92,12 @@ async def resource_server(monkeypatch):
             elif path == "/stacked":
                 extra = "Content-Encoding: gzip, deflate\r\n"
                 body = zlib.compress(gzip.compress(b"text"))
+            elif path == "/echo-accept-encoding":
+                body = b"\n".join(
+                    line.partition(b":")[2].strip()
+                    for line in headers.split(b"\r\n")
+                    if line.lower().startswith(b"accept-encoding:")
+                )
             elif path == "/upload":
                 if not await reader.read(4):
                     return  # The client cancelled the stalled upload.
@@ -100,10 +107,8 @@ async def resource_server(monkeypatch):
                 return
             elif path == "/fixture.src.rpm":
                 body = b"\xed\xab\xee\xdb\x00\xff"
-            elif path == "/no-location":
-                status = "302 Found"
-            elif path == "/missing":
-                status = "404 Not Found"
+            elif path in empty_responses:
+                status = empty_responses[path]
             else:
                 extra = "Content-Encoding: gzip\r\n"
                 body = gzip.compress(
@@ -671,12 +676,19 @@ class TestSSRFAndRedirects:  # pylint: disable=too-many-public-methods
                 ("GET", "/clear-query"),
             ]
 
+    @pytest.mark.parametrize("headers", [{}, {"Accept-Encoding": "identity"}])
+    async def test_download_advertises_httpx_encodings(self, monkeypatch, headers):
+        """Check the wire header even when the two libraries' defaults coincide."""
+        service = httpx.AsyncClient(headers=headers)
+        with patch("src.client._ServiceClient", return_value=service):
+            async with resource_server(monkeypatch) as (origin, _, remote, _):
+                echoed = await fetch_text(f"{origin}/echo-accept-encoding", remote)
+                assert echoed.text == service.headers["Accept-Encoding"]
+
     async def test_stacked_log_encoding(self, monkeypatch):
-        """Never report a compressed payload as successful UTF-8 log text."""
+        """The download path must return the original text after both decoders."""
         async with resource_server(monkeypatch) as (origin, _, remote, _):
-            with pytest.raises(HTTPException) as exc:
-                await _download_log_content(f"{origin}/stacked", remote)
-            assert exc.value.status_code == 502
+            assert await _download_log_content(f"{origin}/stacked", remote) == "text"
 
     async def test_redirected_post_write_timeout(self, monkeypatch):
         """A stalled upload after a 307 uses the write deadline, not the read deadline."""
