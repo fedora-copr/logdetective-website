@@ -51,9 +51,12 @@ def wire_url(value: str) -> URL:
 def _resolve_reference(base: URL, value: str) -> URL:
     """Merge raw components so neither escaped slashes nor empty segments are lost."""
     reference = wire_url(value)
-    if reference.scheme != "":
+    # Pylint mistakes these Yarl cached properties for callables.
+    # pylint: disable-next=using-constant-test
+    if reference.scheme:
         return reference
-    if reference.raw_authority != "":
+    # pylint: disable-next=using-constant-test
+    if reference.raw_authority:
         return reference.with_scheme(base.scheme)
     path = reference.raw_path
     query = reference.raw_query_string
