@@ -9,7 +9,7 @@ import shutil
 import tarfile
 import tempfile
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import AsyncExitStack, aclosing, contextmanager
 from dataclasses import dataclass
 from datetime import date
 from functools import lru_cache
@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import aiohttp
+import httpx
 import sentry_sdk
 
 from src.client import RemoteResourceClient, remote_timeout
@@ -163,23 +164,63 @@ class TextDownload:
         self.response.raise_for_status()
 
 
+class _LogBody(httpx.AsyncByteStream):
+    """Read directly from aiohttp without introducing another async generator."""
+
+    def __init__(self, reader: aiohttp.StreamReader):
+        self.reader = reader
+
+    # HTTPX uses an async generator; returning an async iterator has the same contract.
+    def __aiter__(self):  # pylint: disable=invalid-overridden-method
+        return self
+
+    async def __anext__(self):
+        chunk = await self.reader.read(65536)
+        if not chunk:
+            raise StopAsyncIteration
+        return chunk
+
+
+class _LogResponse(httpx.Response):
+    """Keep the raw HTTPX iterator alive so its owner can close it on error."""
+
+    def __init__(self, response: aiohttp.ClientResponse, cleanup: AsyncExitStack):
+        super().__init__(
+            response.status,
+            headers=response.raw_headers,
+            stream=_LogBody(response.content),
+        )
+        self.cleanup = cleanup
+
+    # Return the async generator itself so cleanup owns the exact iterator HTTPX reads.
+    def aiter_raw(self, chunk_size=None):  # pylint: disable=invalid-overridden-method
+        raw = super().aiter_raw(chunk_size)
+        self.cleanup.push_async_callback(raw.aclose)
+        return raw
+
+
 async def fetch_text(
     url: str, client: RemoteResourceClient, timeout: float = FETCH_TIMEOUT
 ) -> TextDownload:
     """Read decompressed bytes incrementally and enforce the artifact size limit."""
     data = bytearray()
-    async with client.get(url, timeout=remote_timeout(timeout)) as response:
-        # Older aiohttp versions leave stacked encodings compressed. Never
-        # count or return those bytes as decoded log text.
-        encodings = response.headers.getall("Content-Encoding", [])
-        if "," in ",".join(encodings):
-            raise aiohttp.ClientPayloadError(
-                "Stacked log content encodings are not supported"
-            )
-        async for chunk in response.content.iter_chunked(65536):
-            if len(data) + len(chunk) > LOG_DETECTIVE_MAX_ARTIFACT_SIZE * 1024:
-                raise MaximumArtifactSizeExceeded
-            data.extend(chunk)
+    async with (
+        client.get(
+            url, timeout=remote_timeout(timeout), auto_decompress=False
+        ) as response,
+        AsyncExitStack() as cleanup,
+    ):
+        # aiohttp owns the connection; HTTPX only decodes its raw byte stream.
+        decoded = _LogResponse(response, cleanup)
+        cleanup.push_async_callback(decoded.aclose)
+        try:
+            async with aclosing(decoded.aiter_bytes()) as chunks:
+                async for chunk in chunks:
+                    if len(data) + len(chunk) > LOG_DETECTIVE_MAX_ARTIFACT_SIZE * 1024:
+                        raise MaximumArtifactSizeExceeded
+                    data.extend(chunk)
+        except httpx.DecodingError as exc:
+            raise aiohttp.ClientPayloadError(str(exc)) from exc
         return TextDownload(response, data.decode("utf-8", errors="replace"))
 
 

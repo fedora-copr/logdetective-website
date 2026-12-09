@@ -44,13 +44,11 @@ class SSRFProtectedResolver(aiohttp.ThreadedResolver):
 
 
 class SSRFProtectedConnector(aiohttp.TCPConnector):
-    """Disable reuse and validate IP literals that bypass aiohttp's resolver."""
+    """Validate IP literals that bypass aiohttp's resolver."""
 
     def __init__(self):
         super().__init__(
             resolver=SSRFProtectedResolver(),
-            force_close=True,
-            use_dns_cache=False,
             limit=LOGDETECTIVE_MAX_CONNECTION_LIMIT,
         )
 
